@@ -356,7 +356,7 @@ impl Extension for GigaViewer {
                 series: product.series.map(|series| series.title),
                 direction: Some(direction),
                 first_page,
-                pages,
+                pages: Box::pin(futures::future::ready(Ok(pages))),
             })
         })
     }

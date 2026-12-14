@@ -13,7 +13,7 @@ use aes_gcm::{
 };
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, join_all};
 use reqwest::{Client, header::HeaderValue, redirect::Policy};
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use crate::{Account, Catalog, Chapter, ChapterLink, Extension, Listing, Series, 
 
 const SITE: &str = "https://read.amazon.co.jp/";
 const TIMEOUT: Duration = Duration::from_secs(30);
+const SPREADS: usize = 5;
 // Kindle serves its reader bootstrap only to a supported desktop browser.
 const READER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
 
@@ -216,74 +217,96 @@ impl Extension for Kindle {
     fn chapter<'a>(&'a self, http: &'a Client, url: &'a Url) -> BoxFuture<'a, Result<Chapter>> {
         Box::pin(async move {
             let book = book(http, url).await?;
-            let initial = render(&book, 0, true).await?;
-            let mut locations = initial
-                .locations
-                .as_deref()
-                .context("Kindle render has no location map")?
-                .iter()
-                .copied();
-            let mut next = locations.next();
-            let mut seen = HashSet::new();
-            let mut pages = Vec::new();
-            // Locations can land inside the same spread. Advance by the range
-            // Kindle actually rendered, keeping images in their first-seen order.
-            while let Some(position) = next {
-                let subsequent;
-                let rendered = if position == 0 {
-                    &initial
-                } else {
-                    subsequent = render(&book, position, false).await?;
-                    &subsequent
-                };
-                let end = rendered
-                    .pages
-                    .last()
-                    .map_or(position, |page| page.end_position_id);
-                next = locations.find(|location| !(position..=end).contains(location));
-                let Manifest { cdn, cdn_resources } = &rendered.manifest;
-                for element in rendered.pages.iter().flat_map(|page| &page.children) {
-                    let Some(reference) = &element.image_reference else {
-                        continue;
-                    };
-                    if !seen.insert(element.element_id) {
-                        continue;
-                    }
-                    let resource = cdn_resources
-                        .iter()
-                        .find(|resource| &resource.url == reference)
-                        .context("Kindle image is missing from its manifest")?;
-                    let mut url = image_url(&format!(
-                        "{}/{}",
-                        cdn.base_url.trim_end_matches('/'),
-                        resource.url
-                    ))?;
-                    url.set_query(
-                        cdn.auth_parameter
-                            .as_deref()
-                            .or(resource.auth_parameter.as_deref()),
-                    );
-                    // Append only for encrypted images: existing signed query bytes
-                    // must stay exactly as the manifest gave them.
-                    let token = &book.karamel_token;
-                    if cdn.is_encrypted {
-                        url.query_pairs_mut()
-                            .append_pair("token", &token.token)
-                            .append_pair("expiration", &token.expires_at.to_string());
-                    }
-                    pages.push(serde_json::to_string(&Page {
-                        url: url.into(),
-                        token: cdn.is_encrypted.then(|| token.clone()),
-                    })?);
-                }
-            }
-            ensure!(!pages.is_empty(), "Kindle book has no manga images");
             Ok(Chapter {
-                title: book.title,
+                title: book.title.clone(),
                 series: None,
                 direction: None,
                 first_page: None,
-                pages,
+                pages: Box::pin(async move {
+                    let mut initial = render(&book, 0, true).await?;
+                    let map = initial
+                        .locations
+                        .take()
+                        .context("Kindle render has no location map")?;
+                    let mut locations = map.as_slice();
+                    let mut batch = vec![(0, Ok(initial))].into_iter();
+                    let mut seen = HashSet::new();
+                    let mut pages = Vec::new();
+                    let mut misses = 0;
+                    // A spread usually covers two locations. The cover and the last
+                    // spread can stand alone, so only the actual end confirms a start.
+                    let mut stride = SPREADS * 2;
+                    while let Some(&position) = locations.first() {
+                        let rendered = match batch.next() {
+                            Some((start, result)) if start == position => result?,
+                            other => {
+                                // Discard even errors from mispredicted starts. On an
+                                // irregular layout, finish one request at a time.
+                                if other.is_some() {
+                                    misses += 1;
+                                }
+                                let count = if misses < 2 { 4 } else { 1 };
+                                let starts = locations.iter().step_by(stride).take(count);
+                                let book = &book;
+                                batch = join_all(starts.map(|&start| async move {
+                                    (start, render(book, start, false).await)
+                                }))
+                                .await
+                                .into_iter();
+                                continue;
+                            }
+                        };
+                        let end = rendered
+                            .pages
+                            .last()
+                            .map_or(position, |p| p.end_position_id);
+                        let covered = 1 + locations[1..]
+                            .iter()
+                            .take_while(|id| (position..=end).contains(*id))
+                            .count();
+                        locations = &locations[covered..];
+                        if position != 0 {
+                            stride = covered;
+                        }
+                        let Manifest { cdn, cdn_resources } = &rendered.manifest;
+                        for element in rendered.pages.iter().flat_map(|page| &page.children) {
+                            let Some(reference) = &element.image_reference else {
+                                continue;
+                            };
+                            if !seen.insert(element.element_id) {
+                                continue;
+                            }
+                            let resource = cdn_resources
+                                .iter()
+                                .find(|resource| &resource.url == reference)
+                                .context("Kindle image is missing from its manifest")?;
+                            let mut url = image_url(&format!(
+                                "{}/{}",
+                                cdn.base_url.trim_end_matches('/'),
+                                resource.url
+                            ))?;
+                            url.set_query(
+                                cdn.auth_parameter
+                                    .as_deref()
+                                    .or(resource.auth_parameter.as_deref()),
+                            );
+                            // Append only for encrypted images: existing signed query bytes
+                            // must stay exactly as the manifest gave them.
+                            let token = &book.karamel_token;
+                            if cdn.is_encrypted {
+                                url.query_pairs_mut()
+                                    .append_pair("token", &token.token)
+                                    .append_pair("expiration", &token.expires_at.to_string());
+                            }
+                            pages.push(serde_json::to_string(&Page {
+                                url: url.into(),
+                                token: cdn.is_encrypted.then(|| token.clone()),
+                            })?);
+                        }
+                    }
+                    ensure!(!pages.is_empty(), "Kindle book has no manga images");
+                    Ok(pages)
+                }),
             })
         })
     }
@@ -448,7 +471,7 @@ async fn render(book: &Book, position: u64, location_map: bool) -> Result<Render
         ("theme", "dark"),
         ("packageType", "TAR"),
         ("encryptionVersion", "NONE"),
-        ("numPage", "5"),
+        ("numPage", &SPREADS.to_string()),
         ("skipPageCount", "0"),
         ("startingPosition", &position.to_string()),
         ("bundleImages", "false"),

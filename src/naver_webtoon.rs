@@ -199,11 +199,11 @@ impl Extension for NaverWebtoon {
                 series: None,
                 direction: Some(ReadingDirection::Vertical),
                 first_page: None,
-                pages: page
+                pages: Box::pin(futures::future::ready(Ok(page
                     .select(&images)
                     .filter_map(|image| image.attr("src"))
                     .map(str::to_owned)
-                    .collect(),
+                    .collect()))),
             })
         })
     }

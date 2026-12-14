@@ -113,7 +113,8 @@ async fn read(http: &reqwest::Client, id: &str, query: &str, pages: &Path) -> Re
         .chapter(http, &Url::parse(&chapter)?)
         .await
         .with_context(|| format!("chapter {chapter}"))?;
-    let first = read.pages.first().context("the chapter has no pages")?;
+    let images = read.pages.await?;
+    let first = images.first().context("the chapter has no pages")?;
     let bytes = site.page(http, first).await.context("page")?;
     let format = image::guess_format(&bytes).context("the page isn't an image")?;
     image::load_from_memory_with_format(&bytes, format).context("the page doesn't decode")?;
@@ -122,7 +123,7 @@ async fn read(http: &reqwest::Client, id: &str, query: &str, pages: &Path) -> Re
     said.push(format!(
         "{title} / {}: {} pages, {:?}",
         read.title,
-        read.pages.len(),
+        images.len(),
         read.direction
     ));
     Ok(said.join(", "))

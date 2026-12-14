@@ -166,7 +166,6 @@ pub struct ChapterLink {
 
 /// A chapter: its pages in reading order, as values only its extension
 /// reads, which Koharu hands back to its `page`.
-#[derive(Clone, Debug)]
 pub struct Chapter {
     pub title: String,
     /// The series' title, which names the chapter's project.
@@ -176,7 +175,8 @@ pub struct Chapter {
     /// `page-spread-left` and `page-spread-right` place a page; `None` when
     /// the site doesn't say.
     pub first_page: Option<PageSide>,
-    pub pages: Vec<String>,
+    /// Only a new project needs the page list. Some sites render it in batches.
+    pub pages: BoxFuture<'static, Result<Vec<String>>>,
 }
 
 /// A side of a two-page spread.

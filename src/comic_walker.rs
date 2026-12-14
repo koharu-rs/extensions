@@ -237,7 +237,7 @@ impl Extension for ComicWalker {
                     Some("right") => Some(PageSide::Right),
                     _ => None,
                 },
-                pages,
+                pages: Box::pin(futures::future::ready(Ok(pages))),
             })
         })
     }

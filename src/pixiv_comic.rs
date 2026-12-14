@@ -280,9 +280,10 @@ impl Extension for PixivComic {
                 .path()
                 .strip_prefix("/viewer/stories/")
                 .with_context(|| format!("{url} isn't an episode"))?;
-            // The viewer signs with the salt its page carries: SHA-256 of the
-            // time and the salt.
-            let page = text(http, url).await?;
+            // The public viewer supplies the salt. Sending the browser's
+            // cookies here can loop back to the same URL. The episode API
+            // below still uses the signed-in client to check access.
+            let page = text(&Client::builder().build()?, url).await?;
             let salt = {
                 let page = Html::parse_document(&page);
                 let script = Selector::parse("script#__NEXT_DATA__").expect("a valid selector");
@@ -324,11 +325,13 @@ impl Extension for PixivComic {
                     Some("right") => Some(PageSide::Right),
                     _ => None,
                 },
-                pages: episode
-                    .pages
-                    .iter()
-                    .map(serde_json::to_string)
-                    .collect::<Result<_, _>>()?,
+                pages: Box::pin(async move {
+                    Ok(episode
+                        .pages
+                        .iter()
+                        .map(serde_json::to_string)
+                        .collect::<serde_json::Result<_>>()?)
+                }),
             })
         })
     }
