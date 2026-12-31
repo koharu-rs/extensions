@@ -19,7 +19,7 @@ use url::Url;
 
 use crate::{
     Catalog, Chapter, ChapterLink, Extension, Listing, PageSide, ReadingDirection, Series,
-    SeriesLink, text,
+    SeriesLink, page, text,
 };
 
 /// A site on GigaViewer.
@@ -191,18 +191,21 @@ impl Extension for GigaViewer {
         &'a self,
         http: &'a Client,
         query: &'a str,
-        _next: Option<&'a str>,
+        next: Option<&'a str>,
     ) -> BoxFuture<'a, Result<Listing>> {
         Box::pin(async move {
+            let number = page(next)?;
             let mut url = Url::parse(self.site)?.join("search")?;
-            url.query_pairs_mut().append_pair("q", query);
+            url.query_pairs_mut()
+                .append_pair("q", query)
+                .append_pair("page", &number.to_string());
             let page = Html::parse_document(&text(http, &url).await?);
             // Each result's thumbnail links its first episode, and its image
             // is named after the series; the older pages and the newer ones
             // share only that.
             let link = selector(r#".search-container section li a[href*="/episode/"]"#);
             let image = selector("img");
-            let series = page
+            let series: Vec<_> = page
                 .select(&link)
                 .filter_map(|link| {
                     let image = link.select(&image).next()?;
@@ -216,7 +219,16 @@ impl Extension for GigaViewer {
                     })
                 })
                 .collect();
-            Ok(Listing { series, next: None })
+            // Some sites give every result at once, without a pager; on a
+            // pager's last page, its next button isn't a link. Shōnen Jump+
+            // lists dozens of pages of only volumes after its series, so a
+            // page without a series ends the results too.
+            let more =
+                !series.is_empty() && page.select(&selector("a.pager-next")).next().is_some();
+            Ok(Listing {
+                series,
+                next: more.then(|| (number + 1).to_string()),
+            })
         })
     }
 
