@@ -1,5 +1,6 @@
 //! Every site that reads without an account, read as Koharu reads it: its
-//! catalogs and a search, each with a cover that's a picture, then a series
+//! catalogs and a search, each with a cover that's a picture, the search's
+//! second page on a site that pages it, then a series
 //! with a free chapter, that chapter, and its first page, which must be an
 //! image. Sites change their pages
 //! without notice, so this runs against them, not recordings; it's ignored
@@ -29,6 +30,17 @@ const SITES: &[(&str, &str)] = &[
     ("comic-gardo", "の"),
     ("comic-earthstar", "の"),
     ("comic-trail", "の"),
+];
+
+/// The sites that page their search, whose searches here fill more than one.
+const PAGED: &[&str] = &[
+    "comic-walker",
+    "naver-webtoon",
+    "pixiv-comic",
+    "webtoons",
+    "shonen-jump-plus",
+    "comic-zenon",
+    "kuragebunch",
 ];
 
 /// How many of a site's series to try for one with a free chapter.
@@ -83,6 +95,24 @@ async fn read(http: &reqwest::Client, id: &str, query: &str, pages: &Path) -> Re
     ensure!(!found.series.is_empty(), "searching {query} found nothing");
     cover(http, site, &found.series).await.context("search")?;
     said.push(format!("search {}", found.series.len()));
+    if PAGED.contains(&id) {
+        let next = found
+            .next
+            .as_deref()
+            .with_context(|| format!("searching {query} has no second page"))?;
+        let second = site
+            .search(http, query, Some(next))
+            .await
+            .context("search's second page")?;
+        ensure!(
+            second
+                .series
+                .iter()
+                .any(|link| found.series.iter().all(|first| first.url != link.url)),
+            "search's second page has nothing its first doesn't"
+        );
+        said.push(format!("second page {}", second.series.len()));
+    }
     series.extend(found.series);
     for &catalog in site.catalogs() {
         let listing = site
